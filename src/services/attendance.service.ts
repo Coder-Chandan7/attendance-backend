@@ -10,6 +10,26 @@ import { Multer } from 'multer';
 import { Holiday } from '../entities/holiday.entity';
 import { LeaveApplication } from '../entities/leave-application.entity';
 
+function parseWorkingHours(workingHours: any): { hours: number; minutes: number } {
+  if (!workingHours) {
+    return { hours: 0, minutes: 0 };
+  }
+  if (typeof workingHours === 'string') {
+    const parts = workingHours.split(':');
+    const hours = parts[0] ? parseInt(parts[0], 10) : 0;
+    const minutes = parts[1] ? parseInt(parts[1], 10) : 0;
+    return { hours: isNaN(hours) ? 0 : hours, minutes: isNaN(minutes) ? 0 : minutes };
+  }
+  if (typeof workingHours === 'object') {
+    const hours = typeof workingHours.hours === 'number' ? workingHours.hours : 
+                  (typeof workingHours.hours === 'string' ? parseInt(workingHours.hours, 10) : 0);
+    const minutes = typeof workingHours.minutes === 'number' ? workingHours.minutes : 
+                    (typeof workingHours.minutes === 'string' ? parseInt(workingHours.minutes, 10) : 0);
+    return { hours: isNaN(hours) ? 0 : hours, minutes: isNaN(minutes) ? 0 : minutes };
+  }
+  return { hours: 0, minutes: 0 };
+}
+
 @Injectable()
 export class AttendanceService {
   constructor(
@@ -119,12 +139,18 @@ export class AttendanceService {
     return this.attendanceRepository.save(session);
   }
 
-  async getTodaySessionStatus(employeeId: number): Promise<{
+  async getTodaySessionStatus(employeeId: number, dateStr?: string): Promise<{
     hasActivePunch: boolean;
     sessionNumber: number;
     punchIn: Date | null;
   }> {
-    const today = new Date();
+    let today: Date;
+    if (dateStr) {
+      const [y, m, d] = dateStr.split('-').map(Number);
+      today = new Date(y, m - 1, d);
+    } else {
+      today = new Date();
+    }
     today.setHours(0, 0, 0, 0);
 
     const activeSession = await this.attendanceRepository.findOne({
@@ -213,14 +239,12 @@ export class AttendanceService {
           lateCheckIns++;
         }
       }
-      // Compute average working hours from working_hours interval string "HH:MM:SS"
+      // Compute average working hours from working_hours
       if (record.working_hours) {
-        const parts = record.working_hours.split(':');
-        if (parts.length >= 2) {
-          const mins = parseInt(parts[0]) * 60 + parseInt(parts[1]);
-          totalWorkingMinutes += mins;
-          workingMinutesCount++;
-        }
+        const parsed = parseWorkingHours(record.working_hours);
+        const mins = parsed.hours * 60 + parsed.minutes;
+        totalWorkingMinutes += mins;
+        workingMinutesCount++;
       }
     }
 
@@ -293,11 +317,10 @@ export class AttendanceService {
       return new Date(ts).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true });
     };
 
-    const formatDuration = (workingHours: string | null): string => {
+    const formatDuration = (workingHours: any): string => {
       if (!workingHours) return '0h:00m';
-      const parts = workingHours.split(':');
-      if (parts.length >= 2) return `${parseInt(parts[0])}h:${parts[1]}m`;
-      return '0h:00m';
+      const parsed = parseWorkingHours(workingHours);
+      return `${parsed.hours}h:${parsed.minutes.toString().padStart(2, '0')}m`;
     };
 
     return employees.map((emp: any) => {
@@ -432,12 +455,10 @@ export class AttendanceService {
     for (const record of records) {
       let mins = 0;
       if (record.working_hours) {
-        const parts = record.working_hours.split(':');
-        if (parts.length >= 2) {
-          mins = parseInt(parts[0]) * 60 + parseInt(parts[1]);
-          totalWorkingMinutes += mins;
-          daysWithWorkingHours++;
-        }
+        const parsed = parseWorkingHours(record.working_hours);
+        mins = parsed.hours * 60 + parsed.minutes;
+        totalWorkingMinutes += mins;
+        daysWithWorkingHours++;
       }
       dailyWorkingHours.push({
         date: record.attendance_date,
@@ -500,11 +521,10 @@ export class AttendanceService {
       return new Date(ts).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true });
     };
 
-    const formatWorkedHours = (workingHours: string | null): string => {
+    const formatWorkedHours = (workingHours: any): string => {
       if (!workingHours) return '0h 0m';
-      const parts = workingHours.split(':');
-      if (parts.length >= 2) return `${parseInt(parts[0])}h ${parseInt(parts[1])}m`;
-      return '0h 0m';
+      const parsed = parseWorkingHours(workingHours);
+      return `${parsed.hours}h ${parsed.minutes}m`;
     };
 
     const getStatus = (record: Attendance, dateKey: string): string => {
@@ -534,7 +554,7 @@ export class AttendanceService {
 
   /**
    * Returns monthly attendance statistics for a whole company.
-   * Useful for the owner reports screen.
+   * Uses a single bulk query instead of per-day getDailySummary calls to avoid N+1 performance issues.
    */
   async getCompanyMonthlyStats(companyId: number, month: number, year: number) {
     const startDate = new Date(year, month - 1, 1);
@@ -542,39 +562,61 @@ export class AttendanceService {
     const startStr = startDate.toISOString().slice(0, 10);
     const endStr = endDate.toISOString().slice(0, 10);
 
-    // Get all days for the month
-    const days: string[] = [];
-    for (let d = new Date(startDate); d <= endDate; d.setDate(d.getDate() + 1)) {
-      days.push(d.toISOString().slice(0, 10));
+    // Single query: fetch all attendance records for the company for the entire month
+    const records = await this.attendanceRepository
+      .createQueryBuilder('a')
+      .leftJoinAndSelect('a.employee', 'emp')
+      .where('a.attendance_date BETWEEN :start AND :end', { start: startStr, end: endStr })
+      .andWhere('emp.companyId = :companyId', { companyId })
+      .andWhere('emp.isActive = true')
+      .andWhere('emp.isDeleted = false')
+      .getMany();
+
+    // Group records by date string for trend data
+    const byDate = new Map<string, Attendance[]>();
+    for (const record of records) {
+      const dateKey = (record.attendance_date instanceof Date)
+        ? record.attendance_date.toISOString().slice(0, 10)
+        : new Date(record.attendance_date as any).toISOString().slice(0, 10);
+      if (!byDate.has(dateKey)) byDate.set(dateKey, []);
+      byDate.get(dateKey)!.push(record);
     }
 
-    const trendData: any[] = [];
     let totalPresent = 0;
     let totalLate = 0;
     let totalWorkingMins = 0;
     let recordsCount = 0;
+    const trendData: any[] = [];
 
-    for (const date of days) {
-      const summary = await this.getDailySummary(date, companyId);
-      if (summary.totalEmployees > 0) {
-        trendData.push({
-          date,
-          present: summary.present,
-          late: summary.lateCheckIns,
-        });
-        totalPresent += summary.present;
-        totalLate += summary.lateCheckIns;
-        // Total working minutes based on avg * count
-        totalWorkingMins += (summary.avgWorkingHours * 60) * summary.present;
-        recordsCount += summary.present;
+    for (const [date, dayRecords] of Array.from(byDate.entries()).sort()) {
+      let dayPresent = 0;
+      let dayLate = 0;
+
+      for (const record of dayRecords) {
+        if (record.punch_in) {
+          dayPresent++;
+          const punchInDate = new Date(record.punch_in);
+          const h = punchInDate.getHours();
+          const m = punchInDate.getMinutes();
+          if (h > 9 || (h === 9 && m > 30)) dayLate++;
+        }
+        if (record.working_hours) {
+          const parsed = parseWorkingHours(record.working_hours);
+          totalWorkingMins += parsed.hours * 60 + parsed.minutes;
+          recordsCount++;
+        }
       }
+
+      totalPresent += dayPresent;
+      totalLate += dayLate;
+      trendData.push({ date, present: dayPresent, late: dayLate });
     }
 
     return {
       companySummary: {
         totalPresent,
         totalLate,
-        avgAttendance: recordsCount > 0 ? Math.round((totalPresent / (recordsCount + totalLate)) * 100) : 0, // Simplified
+        avgAttendance: recordsCount > 0 ? Math.round((totalPresent / (totalPresent + totalLate || 1)) * 100) : 0,
         avgWorkingHours: recordsCount > 0 ? Math.round((totalWorkingMins / recordsCount / 60) * 10) / 10 : 0,
       },
       trendData,

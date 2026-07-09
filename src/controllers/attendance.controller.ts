@@ -36,9 +36,13 @@ export class AttendanceController {
   @Get('session-status/:employeeId')
   @ApiOperation({ summary: 'Get today punch-in status' })
   @ApiParam({ name: 'employeeId', type: Number })
+  @ApiQuery({ name: 'date', required: false, description: 'Optional custom date' })
   @ApiResponse({ status: 200, description: 'Session status retrieved.' })
-  async getTodaySessionStatus(@Param('employeeId') employeeId: string) {
-    return this.attendanceService.getTodaySessionStatus(+employeeId);
+  async getTodaySessionStatus(
+    @Param('employeeId') employeeId: string,
+    @Query('date') date?: string,
+  ) {
+    return this.attendanceService.getTodaySessionStatus(+employeeId, date);
   }
 
   @Get('daily-summary')
